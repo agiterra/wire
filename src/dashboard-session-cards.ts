@@ -188,7 +188,20 @@ export function usageBurnRow(m: any): string {
     '<span title="slope of the collector samples over the last hour">' + (m.rate_pct_h == null ? "rate —" : m.rate_pct_h + " %/h") + "</span>" +
     "<span>" + (m.est_left_h == null ? "left —" : "left " + h(m.est_left_h)) + "</span>" +
     '<span title="' + e(m.reset_at || "") + '">resets ' + h(m.reset_h) + "</span>" +
-    (m.status ? '<span class="sb-status">' + e(m.status) + "</span>" : "") + "</div></div>";
+    (m.status ? '<span class="sb-status">' + e(m.status) + "</span>" : "") + usageDollars(m.dollars, m.meter) + "</div></div>";
+}
+
+/** ENG-6085: the meter-pace dollars on a usage row. spent = used% x plan price per window; API = the window's tokens
+ *  at public API list price. Numbers come from meter-pace.json via the collector; nothing is recomputed here. */
+export function usageDollars(d: any, meter: any): string {
+  if (!d) return "";
+  const usd = (v: any) => (v == null ? "?" : "$" + (v >= 1 ? Number(v).toFixed(2) : Number(v).toFixed(3)));
+  const per = String(meter || "") === "neon" ? "5h" : "wk";
+  const plan = d.spent != null
+    ? usd(d.spent) + " of " + usd(d.price_window) + "/" + per + (d.plan_est ? " est." : "")
+    : String(meter || "").indexOf("fable:") === 0 ? "in Max seat" : "plan $ —";
+  return '<span class="sb-usd" title="spent = used% x ' + scEsc(d.plan || "plan") + ' price per window; API = window tokens x list price">' +
+    plan + " · API " + usd(d.token_usd) + (d.token_est ? " est." : "") + "</span>";
 }
 
 /** Above the cards: running counts per runtime, collector as-of (stale marker), the usage burn strip. */
@@ -204,7 +217,11 @@ export function sessionHead(d: any, now: number): string {
   const stale = age != null && age > 300 ? ' <span class="usage-stale">stale ' + Math.round(age / 60) + "m</span>" : "";
   return '<div class="sc-top"><b>' + (c.running ?? (s.agents || []).length) + " running</b>" + (per ? " · " + per : "") +
     ' <span class="sc-asof">sessions as of ' + e(String(s.as_of || "").replace("T", " ").replace("Z", "")) + "Z" + stale + "</span></div>" +
-    '<div class="sb-strip">' + ((s.usage && s.usage.meters) || []).map(usageBurnRow).join("") + "</div>";
+    '<div class="sb-strip">' + ((s.usage && s.usage.meters) || []).map(usageBurnRow).join("") +
+    (s.usage && s.usage.dollars_seat_unknown && s.usage.dollars_seat_unknown.token_usd
+      ? '<div class="sb-row unknown"><div class="sb-name">reaped, seat ?</div><div></div><div class="sb-vals"><span class="sb-usd">API $' +
+        Number(s.usage.dollars_seat_unknown.token_usd).toFixed(2) + " this week (old ledger rows have no account)</span></div></div>"
+      : "") + "</div>";
 }
 
 /** Below the cards: the finished-in-24h list and the collector's "not yet" note. */
@@ -219,7 +236,7 @@ export function sessionFoot(d: any): string {
     (s.not_yet ? '<div class="sc-note">Not yet: ' + e(s.not_yet) + "</div>" : "");
 }
 
-export const SESSION_CARD_HELPERS = [scEsc, scTok, scDur, scAge, sessionFields, cardAttachHref, cardActions, agentCard, cardRank, agentCards, usageBurnRow, sessionHead, sessionFoot].map((f) => f.toString()).join("\n");
+export const SESSION_CARD_HELPERS = [scEsc, scTok, scDur, scAge, sessionFields, cardAttachHref, cardActions, agentCard, cardRank, agentCards, usageBurnRow, usageDollars, sessionHead, sessionFoot].map((f) => f.toString()).join("\n");
 
 export const SESSION_CARD_CSS = `
     .sc-top { margin: 4px 0 8px 0; color: #e5e5e5; font-size: 13px; }
@@ -233,6 +250,7 @@ export const SESSION_CARD_CSS = `
     .sb-mark { position: absolute; top: 0; bottom: 0; width: 2px; background: #e5e5e5; opacity: .7; }
     .sb-vals span { margin-right: 10px; white-space: nowrap; color: #e5e5e5; }
     .sb-status { color: #6b7280 !important; }
+    .sb-usd { color: #86efac !important; }
     .sc-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; margin-bottom: 10px; }
     .sc-card { border: 1px solid #333; border-radius: 6px; padding: 10px 12px; background: #111118; font-size: 12px; min-width: 0; }
     .sc-card.sc-working { border-color: #2f4f3a; } .sc-card.sc-error { border-color: #7f1d1d; }

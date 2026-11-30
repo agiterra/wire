@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { AGENT_CELL_HELPERS } from "./dashboard-agent-cells.js";
-import { SESSION_CARD_HELPERS, agentCard, agentCards, cardAttachHref, scDur, scTok, sessionFoot, sessionHead, usageBurnRow } from "./dashboard-session-cards.js";
+import { SESSION_CARD_HELPERS, agentCard, agentCards, cardAttachHref, scDur, scTok, sessionFoot, sessionHead, usageBurnRow, usageDollars } from "./dashboard-session-cards.js";
 import { renderDashboard } from "./dashboard.js";
 import { isPodLane } from "./peek-screen.js";
 
@@ -94,6 +94,24 @@ describe("usageBurnRow", () => {
     expect(h).toContain("left 14.8h");
     expect(usageBurnRow({ meter: "grok", used_pct: 12, rate_pct_h: null, est_left_h: null, reset_h: 70.7 })).toContain("rate —");
     expect(usageBurnRow({ meter: "grok", used_pct: 12, reset_h: 70.7 })).toContain("resets 3d");
+  });
+});
+
+describe("usageDollars (ENG-6085)", () => {
+  test("spent of plan price, API list $, est. marks, fable has no own price", () => {
+    const h = usageBurnRow({ meter: "claude:personal", used_pct: 56, reset_h: 60,
+      dollars: { plan: "Claude Max 20x", price_window: 46.15, spent: 25.85, plan_est: false, token_usd: 719.75, token_est: false } });
+    expect(h).toContain("$25.85 of $46.15/wk · API $719.75");
+    expect(h).not.toContain("est.");
+    expect(usageDollars({ spent: 0.001, price_window: 0.137, plan_est: true, token_usd: 0 }, "neon")).toContain("$0.001 of $0.137/5h est. · API $0.000");
+    expect(usageDollars({ spent: null, token_usd: 1.5, token_est: true }, "fable:work")).toContain("in Max seat · API $1.50 est.");
+    expect(usageDollars(null, "codex")).toBe("");
+    expect(usageBurnRow({ meter: "grok", used_pct: 12, reset_h: 70.7 })).not.toContain("sb-usd");
+  });
+  test("seat-unknown reaped lanes show as their own strip row", () => {
+    const h = sessionHead({ ok: true, data: { as_of: "2026-11-30T13:00:00Z", counts: {}, usage: { meters: [], dollars_seat_unknown: { token_usd: 698.02 } } } }, Date.parse("2026-11-30T13:00:00Z"));
+    expect(h).toContain("reaped, seat ?");
+    expect(h).toContain("API $698.02 this week");
   });
 });
 
