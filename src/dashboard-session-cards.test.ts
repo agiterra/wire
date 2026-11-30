@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { AGENT_CELL_HELPERS } from "./dashboard-agent-cells.js";
-import { SESSION_CARD_HELPERS, agentCard, agentCards, cardAttachHref, scDur, scTok, sessionFoot, sessionHead, usageBurnRow, usageDollars } from "./dashboard-session-cards.js";
+import { SESSION_CARD_HELPERS, agentCard, agentCards, cardAttachHref, scDur, scTok, sessionFoot, sessionHead, usageBurnRow, usageDollars, usageLanes } from "./dashboard-session-cards.js";
 import { renderDashboard } from "./dashboard.js";
 import { isPodLane } from "./peek-screen.js";
 
@@ -112,6 +112,20 @@ describe("usageDollars (ENG-6085)", () => {
     const h = sessionHead({ ok: true, data: { as_of: "2026-11-30T13:00:00Z", counts: {}, usage: { meters: [], dollars_seat_unknown: { token_usd: 698.02 } } } }, Date.parse("2026-11-30T13:00:00Z"));
     expect(h).toContain("reaped, seat ?");
     expect(h).toContain("API $698.02 this week");
+  });
+  test("fix 3: input $ and output $ shown apart", () => {
+    expect(usageDollars({ spent: 1, price_window: 2, token_usd: 3, in_usd: 1, out_usd: 2 }, "codex")).toContain("API $3.00 (in $1.00 + out $2.00)");
+    expect(usageDollars({ spent: 1, price_window: 2, token_usd: 3 }, "codex")).not.toContain("(in ");
+  });
+  test("fix 1: each lane listed with lane id, harness, seat, own $", () => {
+    const lanes = [{ lane: "eng-2", harness: "codex", meter: "codex", token_usd: 21, in_usd: 6, out_usd: 15, est: false },
+                   { lane: "gone-<1>", harness: "claude", meter: "seat_unknown", token_usd: 20, in_usd: 0, out_usd: 20, est: true }];
+    const h = sessionHead({ ok: true, data: { as_of: "2026-11-30T13:00:00Z", counts: {}, usage: { meters: [], dollars_lanes: lanes } } }, Date.parse("2026-11-30T13:00:00Z"));
+    expect(h).toContain("lanes in window: 2 · API $41.00");
+    expect(h).toContain("<td>eng-2</td><td>codex</td><td>codex</td><td>$21.00</td><td>$6.00</td><td>$15.00</td>");
+    expect(h).toContain("<td>gone-&lt;1&gt;</td><td>claude</td><td>seat ?</td><td>$20.00 est.</td>");
+    expect(usageLanes([])).toContain("none with tokens");
+    expect(usageLanes(undefined)).toBe("");
   });
 });
 

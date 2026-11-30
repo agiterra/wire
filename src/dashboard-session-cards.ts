@@ -200,8 +200,24 @@ export function usageDollars(d: any, meter: any): string {
   const plan = d.spent != null
     ? usd(d.spent) + " of " + usd(d.price_window) + "/" + per + (d.plan_est ? " est." : "")
     : String(meter || "").indexOf("fable:") === 0 ? "in Max seat" : "plan $ —";
-  return '<span class="sb-usd" title="spent = used% x ' + scEsc(d.plan || "plan") + ' price per window; API = window tokens x list price">' +
-    plan + " · API " + usd(d.token_usd) + (d.token_est ? " est." : "") + "</span>";
+  const split = d.in_usd != null || d.out_usd != null ? " (in " + usd(d.in_usd) + " + out " + usd(d.out_usd) + ")" : "";
+  return '<span class="sb-usd" title="spent = used% x ' + scEsc(d.plan || "plan") + ' price per window; API = window tokens x list price; in = input + cache, out = output">' +
+    plan + " · API " + usd(d.token_usd) + (d.token_est ? " est." : "") + split + "</span>";
+}
+
+/** ENG-6085 fix 1 (Brioche 968177): every lane in its seat meter's window with its own API list $, highest first, as
+ *  meter-pace computed it. Collapsed by default: the strip stays one row per meter. */
+export function usageLanes(lanes: any): string {
+  if (!Array.isArray(lanes)) return "";
+  const e = scEsc;
+  const usd = (v: any) => (v == null ? "?" : "$" + Number(v).toFixed(2));
+  const total = lanes.reduce((a: number, r: any) => a + (Number(r && r.token_usd) || 0), 0);
+  return '<details class="sb-lanes"><summary>lanes in window: ' + lanes.length + " · API " + usd(total) + "</summary>" +
+    (lanes.length ? '<table class="sb-lane-table"><tr><th>lane</th><th>harness</th><th>seat</th><th>API $</th><th>in $</th><th>out $</th></tr>' +
+      lanes.map((r: any) => "<tr><td>" + e(r.lane) + "</td><td>" + e(r.harness || "?") + "</td><td>" +
+        e(r.meter === "seat_unknown" ? "seat ?" : r.meter) + "</td><td>" + usd(r.token_usd) + (r.est ? " est." : "") +
+        "</td><td>" + usd(r.in_usd) + "</td><td>" + usd(r.out_usd) + "</td></tr>").join("") + "</table>"
+      : "<div>none with tokens</div>") + "</details>";
 }
 
 /** Above the cards: running counts per runtime, collector as-of (stale marker), the usage burn strip. */
@@ -221,7 +237,7 @@ export function sessionHead(d: any, now: number): string {
     (s.usage && s.usage.dollars_seat_unknown && s.usage.dollars_seat_unknown.token_usd
       ? '<div class="sb-row unknown"><div class="sb-name">reaped, seat ?</div><div></div><div class="sb-vals"><span class="sb-usd">API $' +
         Number(s.usage.dollars_seat_unknown.token_usd).toFixed(2) + " this week (old ledger rows have no account)</span></div></div>"
-      : "") + "</div>";
+      : "") + "</div>" + usageLanes(s.usage && s.usage.dollars_lanes);
 }
 
 /** Below the cards: the finished-in-24h list and the collector's "not yet" note. */
@@ -236,7 +252,7 @@ export function sessionFoot(d: any): string {
     (s.not_yet ? '<div class="sc-note">Not yet: ' + e(s.not_yet) + "</div>" : "");
 }
 
-export const SESSION_CARD_HELPERS = [scEsc, scTok, scDur, scAge, sessionFields, cardAttachHref, cardActions, agentCard, cardRank, agentCards, usageBurnRow, usageDollars, sessionHead, sessionFoot].map((f) => f.toString()).join("\n");
+export const SESSION_CARD_HELPERS = [scEsc, scTok, scDur, scAge, sessionFields, cardAttachHref, cardActions, agentCard, cardRank, agentCards, usageBurnRow, usageDollars, usageLanes, sessionHead, sessionFoot].map((f) => f.toString()).join("\n");
 
 export const SESSION_CARD_CSS = `
     .sc-top { margin: 4px 0 8px 0; color: #e5e5e5; font-size: 13px; }
@@ -251,6 +267,9 @@ export const SESSION_CARD_CSS = `
     .sb-vals span { margin-right: 10px; white-space: nowrap; color: #e5e5e5; }
     .sb-status { color: #6b7280 !important; }
     .sb-usd { color: #86efac !important; }
+    .sb-lanes { margin: -6px 0 12px 0; font-size: 12px; color: #a1a1aa; max-width: 900px; }
+    .sb-lanes summary { cursor: pointer; color: #86efac; }
+    .sb-lane-table { border-collapse: collapse; margin-top: 4px; } .sb-lane-table td, .sb-lane-table th { padding: 1px 10px 1px 0; text-align: left; white-space: nowrap; }
     .sc-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; margin-bottom: 10px; }
     .sc-card { border: 1px solid #333; border-radius: 6px; padding: 10px 12px; background: #111118; font-size: 12px; min-width: 0; }
     .sc-card.sc-working { border-color: #2f4f3a; } .sc-card.sc-error { border-color: #7f1d1d; }
