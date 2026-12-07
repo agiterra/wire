@@ -97,33 +97,33 @@ describe("usageBurnRow", () => {
   });
 });
 
-describe("usageDollars (ENG-6085)", () => {
-  test("spent of plan price, API list $, est. marks, fable has no own price", () => {
+describe("usageDollars (ENG-6085; no API $ since Tim 12-07)", () => {
+  test("spent of plan price, est. marks, fable has no own price, never an API list $", () => {
     const h = usageBurnRow({ meter: "claude:personal", used_pct: 56, reset_h: 60,
-      dollars: { plan: "Claude Max 20x", price_window: 46.15, spent: 25.85, plan_est: false, token_usd: 719.75, token_est: false } });
-    expect(h).toContain("$25.85 of $46.15/wk · API $719.75");
+      dollars: { plan: "Claude Max 20x", price_window: 46.15, spent: 25.85, plan_est: false, token_usd: 719.75, token_est: false, in_usd: 1, out_usd: 2 } });
+    expect(h).toContain("$25.85 of $46.15/wk");
+    expect(h).not.toContain("API");
+    expect(h).not.toContain("719.75");
     expect(h).not.toContain("est.");
-    expect(usageDollars({ spent: 0.001, price_window: 0.137, plan_est: true, token_usd: 0 }, "neon")).toContain("$0.001 of $0.137/5h est. · API $0.000");
-    expect(usageDollars({ spent: null, token_usd: 1.5, token_est: true }, "fable:work")).toContain("in Max seat · API $1.50 est.");
+    expect(usageDollars({ spent: 0.001, price_window: 0.137, plan_est: true, token_usd: 0 }, "neon")).toContain("$0.001 of $0.137/5h est.");
+    expect(usageDollars({ spent: null, token_usd: 1.5, token_est: true }, "fable:work")).toBe('<span class="sb-usd" title="spent = used% x plan price per window">in Max seat</span>');
     expect(usageDollars(null, "codex")).toBe("");
     expect(usageBurnRow({ meter: "grok", used_pct: 12, reset_h: 70.7 })).not.toContain("sb-usd");
   });
-  test("seat-unknown reaped lanes show as their own strip row", () => {
+  test("seat-unknown reaped lanes: no API $ strip row", () => {
     const h = sessionHead({ ok: true, data: { as_of: "2026-11-30T13:00:00Z", counts: {}, usage: { meters: [], dollars_seat_unknown: { token_usd: 698.02 } } } }, Date.parse("2026-11-30T13:00:00Z"));
-    expect(h).toContain("reaped, seat ?");
-    expect(h).toContain("API $698.02 this week");
+    expect(h).not.toContain("698.02");
+    expect(h).not.toContain("API");
   });
-  test("fix 3: input $ and output $ shown apart", () => {
-    expect(usageDollars({ spent: 1, price_window: 2, token_usd: 3, in_usd: 1, out_usd: 2 }, "codex")).toContain("API $3.00 (in $1.00 + out $2.00)");
-    expect(usageDollars({ spent: 1, price_window: 2, token_usd: 3 }, "codex")).not.toContain("(in ");
-  });
-  test("fix 1: each lane listed with lane id, harness, seat, own $", () => {
-    const lanes = [{ lane: "eng-2", harness: "codex", meter: "codex", token_usd: 21, in_usd: 6, out_usd: 15, est: false },
-                   { lane: "gone-<1>", harness: "claude", meter: "seat_unknown", token_usd: 20, in_usd: 0, out_usd: 20, est: true }];
+  test("each lane listed with lane id, harness, seat, tokens; sorted by tokens; no $", () => {
+    const lanes = [{ lane: "eng-2", harness: "codex", meter: "codex", token_usd: 21, in_usd: 6, out_usd: 15, est: false, tokens: { in: 1000, cr: 4000, out: 500 } },
+                   { lane: "gone-<1>", harness: "claude", meter: "seat_unknown", token_usd: 20, est: true, tokens: { in: 1, cw5: 1, cw1h: 1, cr: 2000000, out: 7000 } }];
     const h = sessionHead({ ok: true, data: { as_of: "2026-11-30T13:00:00Z", counts: {}, usage: { meters: [], dollars_lanes: lanes } } }, Date.parse("2026-11-30T13:00:00Z"));
-    expect(h).toContain("lanes in window: 2 · API $41.00");
-    expect(h).toContain("<td>eng-2</td><td>codex</td><td>codex</td><td>$21.00</td><td>$6.00</td><td>$15.00</td>");
-    expect(h).toContain("<td>gone-&lt;1&gt;</td><td>claude</td><td>seat ?</td><td>$20.00 est.</td>");
+    expect(h).toContain("lanes in window: 2</summary>");
+    expect(h).not.toContain("$");
+    expect(h.indexOf("gone-&lt;1&gt;")).toBeLessThan(h.indexOf("eng-2"));
+    expect(h).toContain("<td>eng-2</td><td>codex</td><td>codex</td><td>" + scTok(5500) + "</td><td>" + scTok(500) + "</td>");
+    expect(h).toContain("<td>gone-&lt;1&gt;</td><td>claude</td><td>seat ?</td><td>" + scTok(2007003) + " est.</td>");
     expect(usageLanes([])).toContain("none with tokens");
     expect(usageLanes(undefined)).toBe("");
   });

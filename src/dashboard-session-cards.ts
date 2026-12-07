@@ -191,8 +191,8 @@ export function usageBurnRow(m: any): string {
     (m.status ? '<span class="sb-status">' + e(m.status) + "</span>" : "") + usageDollars(m.dollars, m.meter) + "</div></div>";
 }
 
-/** ENG-6085: the meter-pace dollars on a usage row. spent = used% x plan price per window; API = the window's tokens
- *  at public API list price. Numbers come from meter-pace.json via the collector; nothing is recomputed here. */
+/** ENG-6085: the plan dollars on a usage row: spent = used% x plan price per window. Tim 13:45Z 12-07: "Remove the
+ *  API-token pricing from the dashboard. We never pay API tokens for agent wrangling." So no API list $ here. */
 export function usageDollars(d: any, meter: any): string {
   if (!d) return "";
   const usd = (v: any) => (v == null ? "?" : "$" + (v >= 1 ? Number(v).toFixed(2) : Number(v).toFixed(3)));
@@ -200,23 +200,20 @@ export function usageDollars(d: any, meter: any): string {
   const plan = d.spent != null
     ? usd(d.spent) + " of " + usd(d.price_window) + "/" + per + (d.plan_est ? " est." : "")
     : String(meter || "").indexOf("fable:") === 0 ? "in Max seat" : "plan $ —";
-  const split = d.in_usd != null || d.out_usd != null ? " (in " + usd(d.in_usd) + " + out " + usd(d.out_usd) + ")" : "";
-  return '<span class="sb-usd" title="spent = used% x ' + scEsc(d.plan || "plan") + ' price per window; API = window tokens x list price; in = input + cache, out = output">' +
-    plan + " · API " + usd(d.token_usd) + (d.token_est ? " est." : "") + split + "</span>";
+  return '<span class="sb-usd" title="spent = used% x ' + scEsc(d.plan || "plan") + ' price per window">' + plan + "</span>";
 }
 
-/** ENG-6085 fix 1 (Brioche 968177): every lane in its seat meter's window with its own API list $, highest first, as
- *  meter-pace computed it. Collapsed by default: the strip stays one row per meter. */
+/** ENG-6085 fix 1: every lane in its seat meter's window, by tokens (highest first). No API $ (Tim 12-07). */
 export function usageLanes(lanes: any): string {
   if (!Array.isArray(lanes)) return "";
   const e = scEsc;
-  const usd = (v: any) => (v == null ? "?" : "$" + Number(v).toFixed(2));
-  const total = lanes.reduce((a: number, r: any) => a + (Number(r && r.token_usd) || 0), 0);
-  return '<details class="sb-lanes"><summary>lanes in window: ' + lanes.length + " · API " + usd(total) + "</summary>" +
-    (lanes.length ? '<table class="sb-lane-table"><tr><th>lane</th><th>harness</th><th>seat</th><th>API $</th><th>in $</th><th>out $</th></tr>' +
-      lanes.map((r: any) => "<tr><td>" + e(r.lane) + "</td><td>" + e(r.harness || "?") + "</td><td>" +
-        e(r.meter === "seat_unknown" ? "seat ?" : r.meter) + "</td><td>" + usd(r.token_usd) + (r.est ? " est." : "") +
-        "</td><td>" + usd(r.in_usd) + "</td><td>" + usd(r.out_usd) + "</td></tr>").join("") + "</table>"
+  const tot = (r: any) => Object.values((r && r.tokens) || {}).reduce((a: number, v: any) => a + (Number(v) || 0), 0);
+  const rows = lanes.slice().sort((a: any, b: any) => tot(b) - tot(a));
+  return '<details class="sb-lanes"><summary>lanes in window: ' + lanes.length + "</summary>" +
+    (rows.length ? '<table class="sb-lane-table"><tr><th>lane</th><th>harness</th><th>seat</th><th>tokens</th><th>out</th></tr>' +
+      rows.map((r: any) => "<tr><td>" + e(r.lane) + "</td><td>" + e(r.harness || "?") + "</td><td>" +
+        e(r.meter === "seat_unknown" ? "seat ?" : r.meter) + "</td><td>" + scTok(tot(r)) + (r.est ? " est." : "") +
+        "</td><td>" + scTok(Number(r.tokens && r.tokens.out) || 0) + "</td></tr>").join("") + "</table>"
       : "<div>none with tokens</div>") + "</details>";
 }
 
@@ -234,10 +231,7 @@ export function sessionHead(d: any, now: number): string {
   return '<div class="sc-top"><b>' + (c.running ?? (s.agents || []).length) + " running</b>" + (per ? " · " + per : "") +
     ' <span class="sc-asof">sessions as of ' + e(String(s.as_of || "").replace("T", " ").replace("Z", "")) + "Z" + stale + "</span></div>" +
     '<div class="sb-strip">' + ((s.usage && s.usage.meters) || []).map(usageBurnRow).join("") +
-    (s.usage && s.usage.dollars_seat_unknown && s.usage.dollars_seat_unknown.token_usd
-      ? '<div class="sb-row unknown"><div class="sb-name">reaped, seat ?</div><div></div><div class="sb-vals"><span class="sb-usd">API $' +
-        Number(s.usage.dollars_seat_unknown.token_usd).toFixed(2) + " this week (old ledger rows have no account)</span></div></div>"
-      : "") + "</div>" + usageLanes(s.usage && s.usage.dollars_lanes);
+"</div>" + usageLanes(s.usage && s.usage.dollars_lanes);
 }
 
 /** Below the cards: the finished-in-24h list and the collector's "not yet" note. */
