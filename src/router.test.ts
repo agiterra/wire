@@ -264,3 +264,93 @@ describe("Change A — source_pubkey surfaced ONLY to server-plugin recipients",
     expect(frameMeta(w.frames[0]).source_pubkey).toBeUndefined();
   });
 });
+
+describe("Router bounces a peer's FINAL refusal to the sender (2026-12-18, Baguette 1047744)", () => {
+  // A stub peer: claims every agent on the discovery probe, answers /peers/forward with `forwardStatus`.
+  async function withPeer(forwardStatus: number, fn: () => Promise<void>) {
+    const { loadOrCreateServerIdentity } = await import("./identity");
+    const identity = await loadOrCreateServerIdentity(join(tmpDir, "server.key"));
+    store.createPeer({ name: "mini", base_url: "http://peer.test", pubkey: identity.pubkeyB64 });
+    router.setFederation({ ourPeerName: "ec2", identity });
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      const u = String(url);
+      if (u.includes("/peers/forward")) return new Response('{"error":"cross-broker-server-plugin-not-enabled"}', { status: forwardStatus });
+      return new Response("{}", { status: 200 });
+    }) as typeof fetch;
+    try { await fn(); } finally { globalThis.fetch = realFetch; }
+  }
+  const settle = () => new Promise((r) => setTimeout(r, 50));
+  function bounces(frames: string[]) {
+    return frames.map((f) => f.match(/data: (.*)/)).filter(Boolean).map((m) => JSON.parse(m![1]))
+      .filter((e) => e.topic === "wire.bounce");
+  }
+  const rpcPayload = JSON.stringify({ rpc: { id: "lane-x-host.staging_ro_sql-1", reply_to: "ag" }, method: "host.staging_ro_sql" });
+
+  test("403 -> sender gets wire.bounce with status, dest, seq and rpc_id", async () => {
+    const sess = store.createSession("ag");
+    const w = mockWriter();
+    emitter.register("ag", sess.id, w.writer);
+    await withPeer(403, async () => {
+      const { message } = router.route({ source: "ag", dest: "host-rpc@patisserie", topic: "rpc.request", payload: rpcPayload });
+      await settle();
+      const b = bounces(w.frames);
+      expect(b.length).toBe(1);
+      expect(b[0].source).toBe("wire");
+      const p = b[0].payload;
+      expect(p).toMatchObject({ reason: "peer_refused", seq: message.seq, dest: "host-rpc@patisserie", peer: "mini", status: 403, rpc_id: "lane-x-host.staging_ro_sql-1" });
+      expect(p.error).toContain("cross-broker-server-plugin-not-enabled");
+    });
+  });
+
+  for (const status of [500, 502, 408, 429]) {
+    test(`${status} (may be transient) -> no bounce`, async () => {
+      const sess = store.createSession("ag");
+      const w = mockWriter();
+      emitter.register("ag", sess.id, w.writer);
+      await withPeer(status, async () => {
+        router.route({ source: "ag", dest: "host-rpc@patisserie", topic: "rpc.request", payload: rpcPayload });
+        await settle();
+        expect(bounces(w.frames).length).toBe(0);
+      });
+    });
+  }
+
+  test("a bounce is never bounced, and a broker-originated message is never bounced", async () => {
+    const sess = store.createSession("ag");
+    const w = mockWriter();
+    emitter.register("ag", sess.id, w.writer);
+    await withPeer(403, async () => {
+      router.route({ source: "ag", dest: "ghost", topic: "wire.bounce", payload: "{}" });
+      router.route({ source: "wire", dest: "ghost", topic: "ipc", payload: "{}" });
+      await settle();
+      expect(bounces(w.frames).length).toBe(0);
+    });
+  });
+
+  test("a server-plugin sender is never bounced to", async () => {
+    store.upsertAgent({ id: "plug", display_name: "plug", pubkey: "pk2", permanent: true });
+    router.setServerPluginIds(["plug"]);
+    const sess = store.createSession("plug");
+    const w = mockWriter();
+    emitter.register("plug", sess.id, w.writer);
+    await withPeer(403, async () => {
+      router.route({ source: "plug", dest: "ghost", topic: "rpc.reply", payload: "{}" });
+      await settle();
+      expect(bounces(w.frames).length).toBe(0);
+    });
+  });
+
+  test("a payload that is not rpc-shaped bounces without rpc_id", async () => {
+    const sess = store.createSession("ag");
+    const w = mockWriter();
+    emitter.register("ag", sess.id, w.writer);
+    await withPeer(404, async () => {
+      router.route({ source: "ag", dest: "ghost", topic: "ipc", payload: JSON.stringify("plain text") });
+      await settle();
+      const b = bounces(w.frames);
+      expect(b.length).toBe(1);
+      expect(b[0].payload.rpc_id).toBeUndefined();
+    });
+  });
+});
