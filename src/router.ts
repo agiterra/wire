@@ -58,6 +58,9 @@ export type ReplaySessionStatus = {
 };
 
 /** Input envelope for route()/routeAsync(). */
+/** Topic of the broker's notice to a sender whose federated message a peer refused (see bounceForwardRefusal). */
+export const BOUNCE_TOPIC = "wire.bounce";
+
 export type RouteInput = {
   source: string;
   source_id?: string;
@@ -300,6 +303,58 @@ export class Router {
       this.store.logDelivery(stored.seq, agentId, `forwarded_to:${peer.name}`);
     } else {
       this.store.logDelivery(stored.seq, agentId, `forward_failed:${peer.name}:${"error" in result ? result.error.slice(0, 100) : ""}`);
+      this.bounceForwardRefusal(stored, agentId, original, peer.name, result);
+    }
+  }
+
+  /**
+   * Tell the sender that a peer REFUSED its forwarded message. The forward is async, so the publish already
+   * answered 200 + "forwarded"; without this, a sender that waits for a reply waits out its whole timeout.
+   * Measured 2026-12-18: an EC2 lane's host-rpc-call to host-rpc@patisserie got 403
+   * cross-broker-server-plugin-not-enabled from the peer three times and each call hung 100 s (Baguette 1047744).
+   *
+   * Only a FINAL refusal bounces: a 4xx other than 408/429 (the peer will answer the same envelope the same way).
+   * A 5xx, a timeout or a network error may be transient and stays log-only. Never bounces a bounce, a message
+   * from the broker itself, or a message from a server plugin (plugins do not expect an unknown topic).
+   * Scoped to the sender's session when the original carried one. `rpc_id` is copied from an rpc.request-shaped
+   * payload so a waiting RPC caller can match the bounce to its call; the payload itself is never echoed.
+   */
+  private bounceForwardRefusal(
+    stored: Message,
+    agentId: string,
+    original: RouteInput,
+    peerName: string,
+    result: { ok: false; error: string; status?: number },
+  ): void {
+    const status = result.status;
+    if (status === undefined || status < 400 || status >= 500 || status === 408 || status === 429) return;
+    if (original.source === "wire" || original.topic === BOUNCE_TOPIC) return;
+    if (this.serverPluginIds.has(original.source)) return;
+    let rpcId: string | undefined;
+    try {
+      const p = JSON.parse(original.payload) as { rpc?: { id?: unknown } };
+      if (typeof p?.rpc?.id === "string") rpcId = p.rpc.id;
+    } catch { /* payload need not be JSON */ }
+    try {
+      this.route({
+        source: "wire",
+        topic: BOUNCE_TOPIC,
+        dest: original.source,
+        ...(original.source_cc_session ? { dest_cc_session: original.source_cc_session } : {}),
+        payload: JSON.stringify({
+          reason: "peer_refused",
+          seq: stored.seq,
+          dest: agentId,
+          topic: original.topic,
+          peer: peerName,
+          status,
+          error: result.error,
+          ...(rpcId ? { rpc_id: rpcId } : {}),
+        }),
+      });
+      this.log.warn({ event: "forward_refusal_bounced", seq: stored.seq, dest: agentId, to: original.source, peer: peerName, status }, "peer refusal bounced to sender");
+    } catch (e) {
+      this.log.error({ event: "forward_bounce_error", seq: stored.seq, dest: agentId, to: original.source, err: e }, "bounce to sender failed");
     }
   }
 

@@ -29,7 +29,7 @@ import type { ServerIdentity } from "./identity.js";
 /** Result of an attempted peer forward. */
 export type ForwardResult =
   | { ok: true; peer: string; remoteSeq?: number }
-  | { ok: false; peer: string; error: string }
+  | { ok: false; peer: string; error: string; status?: number }
   | { ok: false; error: "no_peer_claims_dest" };
 
 /** Shape of the POST /peers/forward body. */
@@ -177,7 +177,7 @@ export async function forwardToPeer(
     if (!res.ok) {
       const text = await res.text().catch(() => "");
       log?.warn({ event: "forward_fail", peer: peer.name, status: res.status, body: text }, "peer forward failed");
-      return { ok: false, peer: peer.name, error: `peer responded ${res.status}: ${text.slice(0, 200)}` };
+      return { ok: false, peer: peer.name, error: `peer responded ${res.status}: ${text.slice(0, 200)}`, status: res.status };
     }
     let remoteSeq: number | undefined;
     try {
