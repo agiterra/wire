@@ -31,11 +31,28 @@ export function createSession(operatorId: string, store: Store): { sessionId: st
 
 // --- WebAuthn helpers ---
 
-export function getRpId(): string {
-  // Primary RP ID sent to the browser in registration/auth options. A passkey
-  // is bound to exactly one RP ID (domain), so this must match the domain the
-  // dashboard is served from (e.g. the-wire.ngrok.io for the public tunnel).
-  return getRpIds()[0];
+export function getRpId(host?: string | null): string {
+  // RP ID sent to the browser in registration/auth options. A passkey is bound
+  // to exactly one RP ID (domain), so this must match the domain the dashboard
+  // is served from. With several WIRE_RP_ID entries the request's host picks
+  // one: an exact match, else the longest entry the host is a subdomain of
+  // (garthwaite.app covers terrapin.garthwaite.app). No match: the first entry.
+  const ids = getRpIds();
+  const h = normalizeHost(host);
+  if (h) {
+    const matches = ids.filter((id) => h === id || h.endsWith("." + id));
+    if (matches.length) return matches.sort((a, b) => b.length - a.length)[0];
+  }
+  return ids[0];
+}
+
+/** Lowercase hostname without port; null when absent. */
+export function normalizeHost(host?: string | null): string | null {
+  if (!host) return null;
+  const first = host.split(",")[0].trim().toLowerCase();
+  if (!first) return null;
+  if (first.startsWith("[")) return first.slice(0, first.indexOf("]") + 1);
+  return first.replace(/:\d+$/, "");
 }
 
 /** All RP IDs accepted during verification (comma-separated WIRE_RP_ID). */
@@ -70,14 +87,14 @@ export function getRpName(): string {
   return process.env.WIRE_INSTANCE_NAME ?? "The Wire";
 }
 
-export function generateRegistrationOptions(store: Store, operatorId: string, displayName: string) {
+export function generateRegistrationOptions(store: Store, operatorId: string, displayName: string, host?: string | null) {
   const challenge = crypto.randomUUID() + crypto.randomUUID();
   const challengeB64 = Buffer.from(challenge).toString("base64url");
   store.storeChallenge(challengeB64);
 
   return {
     challenge: challengeB64,
-    rp: { id: getRpId(), name: getRpName() },
+    rp: { id: getRpId(host), name: getRpName() },
     user: {
       id: Buffer.from(operatorId).toString("base64url"),
       name: displayName,
@@ -96,14 +113,14 @@ export function generateRegistrationOptions(store: Store, operatorId: string, di
   };
 }
 
-export function generateAuthenticationOptions(store: Store) {
+export function generateAuthenticationOptions(store: Store, host?: string | null) {
   const challenge = crypto.randomUUID() + crypto.randomUUID();
   const challengeB64 = Buffer.from(challenge).toString("base64url");
   store.storeChallenge(challengeB64);
 
   return {
     challenge: challengeB64,
-    rpId: getRpId(),
+    rpId: getRpId(host),
     timeout: 60000,
     userVerification: "preferred",
   };
