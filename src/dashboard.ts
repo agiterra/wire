@@ -393,8 +393,9 @@ export function renderDashboard(agents: any[], operatorName: string): string {
 <body>
   <header>
     <h1>${process.env.WIRE_INSTANCE_NAME ? process.env.WIRE_INSTANCE_NAME + " - " : ""}The Wire <span>v0.3.0</span></h1>
-    <div class="operator">${esc(operatorName)} · <a href="/auth/logout">logout</a></div>
+    <div class="operator">${esc(operatorName)} · <a href="#" onclick="addPasskeyElsewhere(); return false;" title="One-time link (10 min) to add a passkey at another address of this Wire">add passkey elsewhere</a> · <a href="/auth/logout">logout</a></div>
   </header>
+  <div id="enroll-links" style="display:none; margin: 8px 0; font-size: 12px;"></div>
 
   <div class="stats">
     <div><span class="stat-value">${agents.length}</span> agents</div>
@@ -987,6 +988,30 @@ export function renderDashboard(agents: any[], operatorName: string): string {
       panel.scrollIntoView({ block: 'nearest' });
     }
 
+    async function addPasskeyElsewhere() {
+      const box = document.getElementById('enroll-links');
+      const res = await fetch('/auth/enroll/create', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      box.style.display = 'block';
+      if (!res.ok) {
+        box.style.color = '#f87171';
+        box.textContent = 'enrollment link failed: ' + (data.error || res.status);
+        return;
+      }
+      box.style.color = '';
+      box.textContent = '';
+      const head = document.createElement('div');
+      head.textContent = 'Open ONE of these on the device that should hold the new passkey (one use, ' + Math.round(data.expires_in_s / 60) + ' min):';
+      box.appendChild(head);
+      for (const link of data.links || []) {
+        const a = document.createElement('a');
+        a.href = link; a.textContent = new URL(link).origin; a.target = '_blank'; a.rel = 'noopener';
+        a.style.display = 'block';
+        box.appendChild(a);
+      }
+      if (!(data.links || []).length) box.appendChild(document.createTextNode('No other address is configured (WIRE_ORIGIN).'));
+    }
+
     async function promptSend(agentId) {
       const msg = prompt('Message to ' + agentId + ':');
       if (!msg) return;
@@ -1116,6 +1141,13 @@ export function renderLogin(hasOwner: boolean): string {
 
   <script>
     const hasOwner = ${hasOwner};
+    const enrollCode = new URLSearchParams(location.search).get('enroll');
+    if (enrollCode) {
+      document.querySelector('.card p').textContent = 'Add a passkey for this address. The link is one-time and expires 10 minutes after it was made.';
+      document.getElementById('auth-btn').textContent = 'Add passkey';
+      const nf = document.getElementById('name-field');
+      if (nf) nf.style.display = 'none';
+    }
 
     async function authenticate() {
       const btn = document.getElementById('auth-btn');
@@ -1124,7 +1156,9 @@ export function renderLogin(hasOwner: boolean): string {
       errEl.style.display = 'none';
 
       try {
-        if (!hasOwner) {
+        if (enrollCode) {
+          await doEnroll();
+        } else if (!hasOwner) {
           await doRegister();
         } else {
           await doLogin();
@@ -1169,6 +1203,39 @@ export function renderLogin(hasOwner: boolean): string {
       });
 
       window.location.reload();
+    }
+
+    async function doEnroll() {
+      const res = await fetch('/auth/enroll/options', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: enrollCode }),
+      });
+      const options = await res.json();
+      if (!res.ok) throw new Error(options.error || ('enroll options ' + res.status));
+      options.challenge = base64urlToBuffer(options.challenge);
+      options.user.id = base64urlToBuffer(options.user.id);
+      const credential = await navigator.credentials.create({ publicKey: options });
+      const response = credential.response;
+      const verifyRes = await fetch('/auth/enroll/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          code: enrollCode,
+          id: credential.id,
+          rawId: bufferToBase64url(credential.rawId),
+          response: {
+            clientDataJSON: bufferToBase64url(response.clientDataJSON),
+            attestationObject: bufferToBase64url(response.attestationObject),
+          },
+          type: credential.type,
+        }),
+      });
+      if (!verifyRes.ok) {
+        const err = await verifyRes.json().catch(() => ({}));
+        throw new Error(err.error || ('enroll verify ' + verifyRes.status));
+      }
+      window.location.href = '/';
     }
 
     async function doLogin() {

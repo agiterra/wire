@@ -38,6 +38,7 @@ import {
   generateAuthenticationOptions,
   getRpIds,
   getExpectedOrigins,
+  normalizeHost,
 } from "./auth.js";
 import { verifyRegistrationResponse, verifyAuthenticationResponse } from "@simplewebauthn/server";
 import type { Logger } from "pino";
@@ -537,6 +538,11 @@ export function createServer({ port, store, router, emitter, log, heartbeats, on
     if (err) return err;
     if (!isSessionOwner(sessionId, agentId)) return c.json({ error: "session does not belong to agent" }, 403);
     return null;
+  }
+
+  /** Host the browser used: X-Forwarded-Host (ngrok) first, else Host. */
+  function requestHost(c: Context): string | null {
+    return c.req.header("x-forwarded-host") ?? c.req.header("host") ?? null;
   }
 
   /** Require authenticated operator (WebAuthn). */
@@ -2264,7 +2270,7 @@ export function createServer({ port, store, router, emitter, log, heartbeats, on
     }
 
     const operatorId = crypto.randomUUID();
-    const options = generateRegistrationOptions(store, operatorId, displayName);
+    const options = generateRegistrationOptions(store, operatorId, displayName, requestHost(c));
     return c.json({ ...options, _operatorId: operatorId });
   });
 
@@ -2333,7 +2339,7 @@ export function createServer({ port, store, router, emitter, log, heartbeats, on
   // --- Auth: Login ---
 
   app.post("/auth/login/options", async (c) => {
-    const options = generateAuthenticationOptions(store);
+    const options = generateAuthenticationOptions(store, requestHost(c));
 
     // Don't send allowCredentials — let the browser use discoverable credentials (passkeys).
     // This avoids the ArrayBuffer conversion issue and is the modern passkey flow.
@@ -2396,6 +2402,100 @@ export function createServer({ port, store, router, emitter, log, heartbeats, on
     const { cookie } = createAuthSession(stored.operator_id, store);
     c.header("Set-Cookie", cookie);
     return c.json({ authenticated: true });
+  });
+
+  // --- Auth: add a passkey for another address (enrollment) ---
+  //
+  // A passkey is bound to one RP ID, so an owner who signed in at
+  // patisserie.ngrok.io has no passkey that works at terrapin.garthwaite.app.
+  // A signed-in operator mints a one-time enrollment code (10 min); opening
+  // <other origin>/?enroll=<code> registers a new passkey for that host's RP ID
+  // and attaches it to the operator who minted the code. Registration itself
+  // stays closed: no code, no new credential.
+
+  const ENROLL_LABEL = "passkey-enroll";
+  const ENROLL_TTL_MS = 10 * 60_000;
+
+  function liveEnrollment(code: unknown): { created_by: string } | null {
+    if (typeof code !== "string" || !code) return null;
+    const inv = store.getInvite(code);
+    if (!inv || inv.label !== ENROLL_LABEL || inv.used_by) return null;
+    if (Date.now() - inv.created_at > ENROLL_TTL_MS) return null;
+    return inv;
+  }
+
+  app.post("/auth/enroll/create", (c) => {
+    const err = requireOperator(c);
+    if (err) return err;
+    const operatorId = getOperatorFromSession(c.req.header("cookie"), store) ?? store.getOwnerId();
+    if (!operatorId) return c.json({ error: "no operator to enroll for" }, 409);
+    const code = crypto.randomUUID();
+    store.createInvite(code, operatorId, ENROLL_LABEL);
+    const here = normalizeHost(requestHost(c));
+    const links = getExpectedOrigins()
+      .filter((o) => { try { return new URL(o).hostname !== here; } catch { return false; } })
+      .map((o) => `${o}/?enroll=${code}`);
+    return c.json({ code, expires_in_s: ENROLL_TTL_MS / 1000, links });
+  });
+
+  app.post("/auth/enroll/options", async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const inv = liveEnrollment(body.code);
+    if (!inv) return c.json({ error: "enrollment code invalid, used or expired" }, 403);
+    const op = store.getOperator(inv.created_by);
+    const options = generateRegistrationOptions(store, inv.created_by, op?.display_name ?? "Operator", requestHost(c));
+    return c.json(options);
+  });
+
+  app.post("/auth/enroll/verify", async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const { id, rawId, response: resp, type, code } = body;
+    const inv = liveEnrollment(code);
+    if (!inv) return c.json({ error: "enrollment code invalid, used or expired" }, 403);
+    if (!id || !resp?.attestationObject || !resp?.clientDataJSON) {
+      return c.json({ error: "invalid registration response" }, 400);
+    }
+    let verification;
+    try {
+      verification = await verifyRegistrationResponse({
+        response: {
+          id,
+          rawId,
+          response: {
+            clientDataJSON: resp.clientDataJSON,
+            attestationObject: resp.attestationObject,
+            transports: resp.transports,
+          },
+          clientExtensionResults: {},
+          type: type ?? "public-key",
+        },
+        expectedChallenge: (ch) => store.consumeChallenge(ch),
+        expectedOrigin: getExpectedOrigins(),
+        expectedRPID: getRpIds(),
+        requireUserVerification: false,
+      });
+    } catch (e: any) {
+      console.error("[wire] passkey enroll verification failed", { error: e?.message, stack: e?.stack });
+      return c.json({ error: `registration verification failed: ${e.message}` }, 400);
+    }
+    if (!verification.verified || !verification.registrationInfo) {
+      return c.json({ error: "registration not verified" }, 400);
+    }
+    // One-time: consume before writing so a replayed code cannot add a second key.
+    if (!store.consumeInvite(code, inv.created_by)) {
+      return c.json({ error: "enrollment code already used" }, 403);
+    }
+    const { credential } = verification.registrationInfo;
+    store.upsertCredential(
+      credential.id,
+      inv.created_by,
+      Buffer.from(credential.publicKey),
+      credential.counter,
+      credential.transports?.join(","),
+    );
+    const { cookie } = createAuthSession(inv.created_by, store);
+    c.header("Set-Cookie", cookie);
+    return c.json({ enrolled: true });
   });
 
   app.get("/auth/logout", (c) => {

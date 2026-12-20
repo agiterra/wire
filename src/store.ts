@@ -1329,6 +1329,11 @@ export class Store {
     return this.db.prepare("SELECT id, display_name, role FROM operators WHERE token = ?").get(token) as any ?? null;
   }
 
+  getOwnerId(): string | null {
+    const row = this.db.prepare("SELECT id FROM operators WHERE role = 'owner' ORDER BY created_at LIMIT 1").get() as { id: string } | null;
+    return row?.id ?? null;
+  }
+
   hasOwner(): boolean {
     return !!(this.db.prepare("SELECT 1 FROM operators WHERE role = 'owner' LIMIT 1").get());
   }
@@ -1388,6 +1393,10 @@ export class Store {
     this.db.prepare(
       "INSERT INTO invites (code, created_by, label, created_at) VALUES (?, ?, ?, ?)"
     ).run(code, createdBy, label ?? null, Date.now());
+  }
+
+  getInvite(code: string): { code: string; created_by: string; label: string | null; used_by: string | null; created_at: number } | null {
+    return (this.db.prepare("SELECT * FROM invites WHERE code = ?").get(code) as any) ?? null;
   }
 
   consumeInvite(code: string, usedBy: string): boolean {
