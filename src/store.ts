@@ -1399,6 +1399,29 @@ export class Store {
     return (this.db.prepare("SELECT * FROM invites WHERE code = ?").get(code) as any) ?? null;
   }
 
+  /**
+   * Redeem a one-time operator invite in one transaction: create the operator,
+   * attach its first passkey, mark the invite used. False (and nothing written)
+   * when the code is unknown, has another label, or was already used. The
+   * operator row is written before the invite is marked, because
+   * invites.used_by references operators(id) and foreign keys are on.
+   */
+  redeemOperatorInvite(
+    code: string,
+    label: string,
+    op: { id: string; displayName: string; role: string; token: string },
+    cred: { id: string; publicKey: Buffer; counter: number; transports?: string },
+  ): boolean {
+    return this.db.transaction(() => {
+      const inv = this.db.prepare("SELECT 1 FROM invites WHERE code = ? AND label = ? AND used_by IS NULL").get(code, label);
+      if (!inv) return false;
+      this.createOperator(op.id, op.displayName, op.role, op.token);
+      this.upsertCredential(cred.id, op.id, cred.publicKey, cred.counter, cred.transports);
+      this.db.prepare("UPDATE invites SET used_by = ?, used_at = ? WHERE code = ?").run(op.id, Date.now(), code);
+      return true;
+    })();
+  }
+
   consumeInvite(code: string, usedBy: string): boolean {
     const invite = this.db.prepare("SELECT * FROM invites WHERE code = ? AND used_by IS NULL").get(code);
     if (!invite) return false;
