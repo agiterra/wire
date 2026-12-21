@@ -14,10 +14,10 @@ import { getRpId, normalizeHost } from "./auth";
 
 // A software authenticator: enough of WebAuthn (packed "none" attestation,
 // ES256) for the server's real @simplewebauthn verification to run.
-function makeAuthenticator() {
+function makeAuthenticator(fixedId?: Buffer) {
   const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
   const jwk = publicKey.export({ format: "jwk" }) as { x: string; y: string };
-  const credId = randomBytes(16);
+  const credId = fixedId ?? randomBytes(16);
   const cose = new Map<number, unknown>([
     [1, 2], [3, -7], [-1, 1],
     [-2, new Uint8Array(Buffer.from(jwk.x, "base64url"))],
@@ -168,5 +168,91 @@ describe("passkey enrollment for another address", () => {
     expect(store.getCredentialsByOperator(store.getOwnerId()!)).toHaveLength(1);
     // A failed attempt does not burn the code.
     expect(store.getInvite(code)!.used_by).toBeNull();
+  });
+});
+
+describe("invite another operator", () => {
+  test("owner invites; invitee becomes a member with their own passkey and signs in", async () => {
+    const owner = makeAuthenticator();
+    const cookie = await claimOwner(owner);
+    const mint = await post("/auth/invite/create", {}, "patisserie.ngrok.io", cookie);
+    expect(mint.status).toBe(200);
+    const { code, links, expires_in_s } = await mint.json() as { code: string; links: string[]; expires_in_s: number };
+    expect(expires_in_s).toBe(86400);
+    expect(links).toEqual([`https://patisserie.ngrok.io/?invite=${code}`, `https://terrapin.garthwaite.app/?invite=${code}`]);
+
+    // Plain registration stays closed.
+    expect((await post("/auth/register/options", {}, "terrapin.garthwaite.app")).status).toBe(403);
+
+    const fede = makeAuthenticator();
+    const opts = await (await post("/auth/invite/options", { code, display_name: "Fede" }, "terrapin.garthwaite.app")).json();
+    expect(opts.rp.id).toBe("garthwaite.app");
+    const res = await post("/auth/invite/verify", { code, display_name: "Fede", ...fede.create(opts, "https://terrapin.garthwaite.app") }, "terrapin.garthwaite.app");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ registered: true, role: "member" });
+    expect(sessionCookie(res)).toContain("wire_session=");
+
+    const ops = (store as any).db.prepare("SELECT id, display_name, role FROM operators ORDER BY created_at").all();
+    expect(ops.map((o: any) => [o.display_name, o.role])).toEqual([["Tim", "owner"], ["Fede", "member"]]);
+    expect(store.getCredentialsByOperator(ops[1].id).map((c) => c.credential_id)).toEqual([fede.id]);
+    expect(store.getInvite(code)!.used_by).toBe(ops[1].id);
+
+    const lopts = await (await post("/auth/login/options", {}, "terrapin.garthwaite.app")).json();
+    expect((await post("/auth/login/verify", fede.get(lopts, "https://terrapin.garthwaite.app"), "terrapin.garthwaite.app")).status).toBe(200);
+
+    // One-time.
+    expect((await post("/auth/invite/options", { code }, "terrapin.garthwaite.app")).status).toBe(403);
+    const replayOpts = await (await post("/auth/enroll/options", { code }, "terrapin.garthwaite.app"));
+    expect(replayOpts.status).toBe(403);
+  });
+
+  test("only a signed-in owner mints; a member and no session are refused", async () => {
+    const cookie = await claimOwner(makeAuthenticator());
+    expect((await post("/auth/invite/create", {}, "patisserie.ngrok.io")).status).toBe(401);
+    const { code } = await (await post("/auth/invite/create", {}, "patisserie.ngrok.io", cookie)).json() as { code: string };
+    const m = makeAuthenticator();
+    const opts = await (await post("/auth/invite/options", { code, display_name: "M" }, "patisserie.ngrok.io")).json();
+    const res = await post("/auth/invite/verify", { code, display_name: "M", ...m.create(opts, "https://patisserie.ngrok.io") }, "patisserie.ngrok.io");
+    const memberCookie = sessionCookie(res);
+    const byMember = await post("/auth/invite/create", {}, "patisserie.ngrok.io", memberCookie);
+    expect(byMember.status).toBe(403);
+  });
+
+  test("enroll codes, unknown and expired invites are refused; a failed verify keeps the code", async () => {
+    const cookie = await claimOwner(makeAuthenticator());
+    expect((await post("/auth/invite/options", { code: "nope" }, "patisserie.ngrok.io")).status).toBe(403);
+    const { code: enroll } = await (await post("/auth/enroll/create", {}, "patisserie.ngrok.io", cookie)).json() as { code: string };
+    expect((await post("/auth/invite/options", { code: enroll }, "patisserie.ngrok.io")).status).toBe(403);
+
+    const { code } = await (await post("/auth/invite/create", {}, "patisserie.ngrok.io", cookie)).json() as { code: string };
+    const opts = await (await post("/auth/invite/options", { code }, "rpg.garthwaite.app")).json();
+    const bad = await post("/auth/invite/verify", { code, ...makeAuthenticator().create(opts, "https://rpg.garthwaite.app") }, "rpg.garthwaite.app");
+    expect(bad.status).toBe(400);
+    expect(store.getInvite(code)!.used_by).toBeNull();
+    expect((store as any).db.prepare("SELECT count(*) n FROM operators").get().n).toBe(1);
+
+    (store as any).db.prepare("UPDATE invites SET created_at = ? WHERE code = ?").run(Date.now() - 25 * 3600_000, code);
+    expect((await post("/auth/invite/options", { code }, "patisserie.ngrok.io")).status).toBe(403);
+  });
+
+  test("an invite cannot reuse a stored passkey id; the code stays live", async () => {
+    const owner = makeAuthenticator();
+    const cookie = await claimOwner(owner);
+    const before = store.getCredential(owner.id)!;
+    const { code } = await (await post("/auth/invite/create", {}, "patisserie.ngrok.io", cookie)).json() as { code: string };
+    const clone = makeAuthenticator(Buffer.from(owner.id, "base64url"));
+    const opts = await (await post("/auth/invite/options", { code, display_name: "X" }, "patisserie.ngrok.io")).json();
+    const res = await post("/auth/invite/verify", { code, display_name: "X", ...clone.create(opts, "https://patisserie.ngrok.io") }, "patisserie.ngrok.io");
+    expect(res.status).toBe(409);
+    expect((store as any).db.prepare("SELECT count(*) n FROM operators").get().n).toBe(1);
+    expect(store.getInvite(code)!.used_by).toBeNull();
+    const after = store.getCredential(owner.id)!;
+    expect([after.operator_id, after.counter]).toEqual([before.operator_id, before.counter]);
+  });
+
+  test("dashboard shows the invite link to the owner only", async () => {
+    const { renderDashboard } = await import("./dashboard");
+    expect(renderDashboard([], "Fede", true)).toContain(`onclick="inviteOperator()`);
+    expect(renderDashboard([], "Tim", false)).not.toContain(`onclick="inviteOperator()`);
   });
 });

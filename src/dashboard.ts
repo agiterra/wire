@@ -37,7 +37,7 @@ function localMachine(): { name: string; aliases: string[] } {
 }
 const MACHINE_HERE = localMachine();
 
-export function renderDashboard(agents: any[], operatorName: string): string {
+export function renderDashboard(agents: any[], operatorName: string, isOwner = false): string {
   // First paint: one card per Wire registry row, session fields "—" until the client's first GET /sessions (ms later).
   const cardCtx = { here: MACHINE_HERE, personaIds: [...PERSONA_IDS], presets: PERSONA_PRESETS, podView: { host: POD_VIEW_HOST, uid: POD_VIEW_UID }, pstatus: {} };
   const cardsHtml = agentCards(agents, null, Date.now(), cardCtx, {});
@@ -393,7 +393,7 @@ export function renderDashboard(agents: any[], operatorName: string): string {
 <body>
   <header>
     <h1>${process.env.WIRE_INSTANCE_NAME ? process.env.WIRE_INSTANCE_NAME + " - " : ""}The Wire <span>v0.3.0</span></h1>
-    <div class="operator">${esc(operatorName)} · <a href="#" onclick="addPasskeyElsewhere(); return false;" title="One-time link (10 min) to add a passkey at another address of this Wire">add passkey elsewhere</a> · <a href="/auth/logout">logout</a></div>
+    <div class="operator">${esc(operatorName)} · <a href="#" onclick="addPasskeyElsewhere(); return false;" title="One-time link (10 min) to add a passkey at another address of this Wire">add passkey elsewhere</a>${isOwner ? ` · <a href="#" onclick="inviteOperator(); return false;" title="One-time link (24 h) that lets another person create their own operator passkey">invite operator</a>` : ""} · <a href="/auth/logout">logout</a></div>
   </header>
   <div id="enroll-links" style="display:none; margin: 8px 0; font-size: 12px;"></div>
 
@@ -988,6 +988,30 @@ export function renderDashboard(agents: any[], operatorName: string): string {
       panel.scrollIntoView({ block: 'nearest' });
     }
 
+    async function inviteOperator() {
+      const box = document.getElementById('enroll-links');
+      const res = await fetch('/auth/invite/create', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      box.style.display = 'block';
+      if (!res.ok) {
+        box.style.color = '#f87171';
+        box.textContent = 'invite link failed: ' + (data.error || res.status);
+        return;
+      }
+      box.style.color = '';
+      box.textContent = '';
+      const head = document.createElement('div');
+      head.textContent = 'Send ONE of these to the person you invite. It makes them an operator with their own passkey (one use, ' + Math.round(data.expires_in_s / 3600) + ' h):';
+      box.appendChild(head);
+      for (const link of data.links || []) {
+        const row = document.createElement('code');
+        row.textContent = link;
+        row.style.display = 'block';
+        row.style.userSelect = 'all';
+        box.appendChild(row);
+      }
+    }
+
     async function addPasskeyElsewhere() {
       const box = document.getElementById('enroll-links');
       const res = await fetch('/auth/enroll/create', { method: 'POST' });
@@ -1142,6 +1166,13 @@ export function renderLogin(hasOwner: boolean): string {
   <script>
     const hasOwner = ${hasOwner};
     const enrollCode = new URLSearchParams(location.search).get('enroll');
+    const inviteCode = enrollCode ? null : new URLSearchParams(location.search).get('invite');
+    if (inviteCode) {
+      document.querySelector('.card p').textContent = 'You are invited to operate this Wire. Enter your name, then create a passkey. The link is one-time and expires 24 hours after it was made.';
+      document.getElementById('auth-btn').textContent = 'Create passkey';
+      const nf = document.getElementById('name-field');
+      if (nf) nf.style.display = 'block';
+    }
     if (enrollCode) {
       document.querySelector('.card p').textContent = 'Add a passkey for this address. The link is one-time and expires 10 minutes after it was made.';
       document.getElementById('auth-btn').textContent = 'Add passkey';
@@ -1158,6 +1189,8 @@ export function renderLogin(hasOwner: boolean): string {
       try {
         if (enrollCode) {
           await doEnroll();
+        } else if (inviteCode) {
+          await doInvite();
         } else if (!hasOwner) {
           await doRegister();
         } else {
@@ -1203,6 +1236,41 @@ export function renderLogin(hasOwner: boolean): string {
       });
 
       window.location.reload();
+    }
+
+    async function doInvite() {
+      const name = document.getElementById('display-name').value || 'Operator';
+      const res = await fetch('/auth/invite/options', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: inviteCode, display_name: name }),
+      });
+      const options = await res.json();
+      if (!res.ok) throw new Error(options.error || ('invite options ' + res.status));
+      options.challenge = base64urlToBuffer(options.challenge);
+      options.user.id = base64urlToBuffer(options.user.id);
+      const credential = await navigator.credentials.create({ publicKey: options });
+      const response = credential.response;
+      const verifyRes = await fetch('/auth/invite/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          code: inviteCode,
+          display_name: name,
+          id: credential.id,
+          rawId: bufferToBase64url(credential.rawId),
+          response: {
+            clientDataJSON: bufferToBase64url(response.clientDataJSON),
+            attestationObject: bufferToBase64url(response.attestationObject),
+          },
+          type: credential.type,
+        }),
+      });
+      if (!verifyRes.ok) {
+        const err = await verifyRes.json().catch(() => ({}));
+        throw new Error(err.error || ('invite verify ' + verifyRes.status));
+      }
+      window.location.href = '/';
     }
 
     async function doEnroll() {

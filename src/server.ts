@@ -2034,7 +2034,7 @@ export function createServer({ port, store, router, emitter, log, heartbeats, on
     if (tokenParam && tokenParam === DASHBOARD_TOKEN) {
       headers["Set-Cookie"] = `wire_token=${tokenParam}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800`;
     }
-    return c.html(_renderDashboard(agents, displayName), 200, headers);
+    return c.html(_renderDashboard(agents, displayName, operator?.role === "owner"), 200, headers);
   });
 
   // --- Recent messages endpoint (for dashboard backfill) ---
@@ -2283,8 +2283,8 @@ export function createServer({ port, store, router, emitter, log, heartbeats, on
     }
 
     // First-claim-owns: only the first passkey claims ownership. Once an owner
-    // exists, registration is closed — additional operators arrive via the
-    // request/approve flow (not yet built), never by self-registering.
+    // exists, registration is closed — additional operators arrive only by an
+    // owner-minted one-time invite (/auth/invite/*), never by self-registering.
     if (store.hasOwner()) {
       return c.json({ error: "instance already claimed" }, 403);
     }
@@ -2496,6 +2496,106 @@ export function createServer({ port, store, router, emitter, log, heartbeats, on
     const { cookie } = createAuthSession(inv.created_by, store);
     c.header("Set-Cookie", cookie);
     return c.json({ enrolled: true });
+  });
+
+  // --- Auth: invite another operator ---
+  //
+  // Registration closes once an owner exists. The owner (signed in with a
+  // passkey, not the shared dashboard token) mints a one-time invite (24 h);
+  // the invitee opens <origin>/?invite=<code>, names themselves and creates a
+  // passkey, which makes a NEW operator with role 'member'. Only the owner
+  // mints, so the owner decides who operates the instance. The invite is
+  // consumed in the same transaction that creates the operator.
+
+  const INVITE_LABEL = "operator-invite";
+  const INVITE_TTL_MS = 24 * 60 * 60_000;
+
+  function liveInvite(code: unknown): { created_by: string } | null {
+    if (typeof code !== "string" || !code) return null;
+    const inv = store.getInvite(code);
+    if (!inv || inv.label !== INVITE_LABEL || inv.used_by) return null;
+    if (Date.now() - inv.created_at > INVITE_TTL_MS) return null;
+    return inv;
+  }
+
+  function inviteeName(raw: unknown): string {
+    const s = typeof raw === "string" ? raw.trim().slice(0, 64) : "";
+    return s || "Operator";
+  }
+
+  app.post("/auth/invite/create", (c) => {
+    const err = requireOperator(c);
+    if (err) return err;
+    const operatorId = getOperatorFromSession(c.req.header("cookie"), store);
+    const op = operatorId ? store.getOperator(operatorId) : null;
+    if (!op || op.role !== "owner") {
+      return c.json({ error: "only the owner, signed in with a passkey, can invite an operator" }, 403);
+    }
+    const code = crypto.randomUUID();
+    store.createInvite(code, op.id, INVITE_LABEL);
+    const links = getExpectedOrigins().map((o) => `${o}/?invite=${code}`);
+    return c.json({ code, expires_in_s: INVITE_TTL_MS / 1000, links });
+  });
+
+  app.post("/auth/invite/options", async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    if (!liveInvite(body.code)) return c.json({ error: "invite invalid, used or expired" }, 403);
+    // The user handle is a fresh id; verify mints the operator id it stores.
+    const options = generateRegistrationOptions(store, crypto.randomUUID(), inviteeName(body.display_name), requestHost(c));
+    return c.json(options);
+  });
+
+  app.post("/auth/invite/verify", async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const { id, rawId, response: resp, type, code } = body;
+    if (!liveInvite(code)) return c.json({ error: "invite invalid, used or expired" }, 403);
+    if (!id || !resp?.attestationObject || !resp?.clientDataJSON) {
+      return c.json({ error: "invalid registration response" }, 400);
+    }
+    let verification;
+    try {
+      verification = await verifyRegistrationResponse({
+        response: {
+          id,
+          rawId,
+          response: {
+            clientDataJSON: resp.clientDataJSON,
+            attestationObject: resp.attestationObject,
+            transports: resp.transports,
+          },
+          clientExtensionResults: {},
+          type: type ?? "public-key",
+        },
+        expectedChallenge: (ch) => store.consumeChallenge(ch),
+        expectedOrigin: getExpectedOrigins(),
+        expectedRPID: getRpIds(),
+        requireUserVerification: false,
+      });
+    } catch (e: any) {
+      console.error("[wire] operator invite verification failed", { error: e?.message, stack: e?.stack });
+      return c.json({ error: `registration verification failed: ${e.message}` }, 400);
+    }
+    if (!verification.verified || !verification.registrationInfo) {
+      return c.json({ error: "registration not verified" }, 400);
+    }
+    const { credential } = verification.registrationInfo;
+    const operatorId = crypto.randomUUID();
+    const redeemed = store.redeemOperatorInvite(
+      code,
+      INVITE_LABEL,
+      { id: operatorId, displayName: inviteeName(body.display_name), role: "member", token: crypto.randomUUID() },
+      {
+        id: credential.id,
+        publicKey: Buffer.from(credential.publicKey),
+        counter: credential.counter,
+        transports: credential.transports?.join(","),
+      },
+    );
+    if (redeemed === "invite") return c.json({ error: "invite already used" }, 403);
+    if (redeemed === "credential") return c.json({ error: "passkey already registered" }, 409);
+    const { cookie } = createAuthSession(operatorId, store);
+    c.header("Set-Cookie", cookie);
+    return c.json({ registered: true, role: "member" });
   });
 
   app.get("/auth/logout", (c) => {
