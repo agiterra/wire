@@ -2591,7 +2591,8 @@ export function createServer({ port, store, router, emitter, log, heartbeats, on
         transports: credential.transports?.join(","),
       },
     );
-    if (!redeemed) return c.json({ error: "invite already used" }, 403);
+    if (redeemed === "invite") return c.json({ error: "invite already used" }, 403);
+    if (redeemed === "credential") return c.json({ error: "passkey already registered" }, 409);
     const { cookie } = createAuthSession(operatorId, store);
     c.header("Set-Cookie", cookie);
     return c.json({ registered: true, role: "member" });

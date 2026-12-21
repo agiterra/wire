@@ -14,10 +14,10 @@ import { getRpId, normalizeHost } from "./auth";
 
 // A software authenticator: enough of WebAuthn (packed "none" attestation,
 // ES256) for the server's real @simplewebauthn verification to run.
-function makeAuthenticator() {
+function makeAuthenticator(fixedId?: Buffer) {
   const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
   const jwk = publicKey.export({ format: "jwk" }) as { x: string; y: string };
-  const credId = randomBytes(16);
+  const credId = fixedId ?? randomBytes(16);
   const cose = new Map<number, unknown>([
     [1, 2], [3, -7], [-1, 1],
     [-2, new Uint8Array(Buffer.from(jwk.x, "base64url"))],
@@ -233,6 +233,21 @@ describe("invite another operator", () => {
 
     (store as any).db.prepare("UPDATE invites SET created_at = ? WHERE code = ?").run(Date.now() - 25 * 3600_000, code);
     expect((await post("/auth/invite/options", { code }, "patisserie.ngrok.io")).status).toBe(403);
+  });
+
+  test("an invite cannot reuse a stored passkey id; the code stays live", async () => {
+    const owner = makeAuthenticator();
+    const cookie = await claimOwner(owner);
+    const before = store.getCredential(owner.id)!;
+    const { code } = await (await post("/auth/invite/create", {}, "patisserie.ngrok.io", cookie)).json() as { code: string };
+    const clone = makeAuthenticator(Buffer.from(owner.id, "base64url"));
+    const opts = await (await post("/auth/invite/options", { code, display_name: "X" }, "patisserie.ngrok.io")).json();
+    const res = await post("/auth/invite/verify", { code, display_name: "X", ...clone.create(opts, "https://patisserie.ngrok.io") }, "patisserie.ngrok.io");
+    expect(res.status).toBe(409);
+    expect((store as any).db.prepare("SELECT count(*) n FROM operators").get().n).toBe(1);
+    expect(store.getInvite(code)!.used_by).toBeNull();
+    const after = store.getCredential(owner.id)!;
+    expect([after.operator_id, after.counter]).toEqual([before.operator_id, before.counter]);
   });
 
   test("dashboard shows the invite link to the owner only", async () => {
