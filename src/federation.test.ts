@@ -154,3 +154,39 @@ describe("findPeerForAgent first-positive-wins (2026-07-02 fournil hang)", () =>
   });
 });
 
+
+describe("findPeerForAgent: live beats grace; grace is never cached (2026-12-22)", () => {
+  const live = { name: "ec2", base_url: "http://live", pubkey: "pk1" };
+  const grace = { name: "terrapin", base_url: "http://grace", pubkey: "pk2" };
+  const store = {
+    listPeers: () => [grace, live],
+    getPeer: (n: string) => (n === "ec2" ? live : grace),
+  } as never;
+  async function withFetch<T>(liveStatus: number, fn: () => Promise<T>): Promise<T> {
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      const u = String(url);
+      if (u.startsWith("http://grace")) return new Response(JSON.stringify({ ok: true, id: "x", live: false }), { status: 200 });
+      return new Response(JSON.stringify({ ok: liveStatus === 200, id: "x", live: true }), { status: liveStatus });
+    }) as typeof fetch;
+    try { return await fn(); } finally { globalThis.fetch = realFetch; }
+  }
+
+  test("a live claim wins over a grace claim that answers first", async () => {
+    const winner = await withFetch(200, () => findPeerForAgent(store, "fondant"));
+    expect(winner?.name).toBe("ec2");
+  });
+
+  test("grace-only claim is used but not cached", async () => {
+    const cache = new DiscoveryCache(60_000);
+    const winner = await withFetch(404, () => findPeerForAgent(store, "fondant", undefined, cache));
+    expect(winner?.name).toBe("terrapin");
+    expect(cache.get("fondant")).toBeNull();
+  });
+
+  test("a live claim is cached", async () => {
+    const cache = new DiscoveryCache(60_000);
+    await withFetch(200, () => findPeerForAgent(store, "fondant", undefined, cache));
+    expect(cache.get("fondant")).toBe("ec2");
+  });
+});

@@ -160,11 +160,39 @@ describe("GET /peers/agents/:id — claims DELIVERABILITY (live session), not me
     store.createSession("fondant");
     const res = await fetch(`${baseUrl}/peers/agents/fondant`);
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ ok: true, id: "fondant" });
+    expect(await res.json()).toEqual({ ok: true, id: "fondant", live: true });
   });
 
   test("unknown agent → 404", async () => {
     const res = await fetch(`${baseUrl}/peers/agents/nobody`);
+    expect(res.status).toBe(404);
+  });
+
+  // 2026-12-22 recycle grace: EC2 dropped vacherin->fondant as
+  // unicast_unknown_dest during fondant's ~10 s recycle gap on Terrapin.
+  test("permanent agent, session ended 5 s ago (recycle gap) → 200 live:false", async () => {
+    const sid = store.createSession("fondant").id;
+    store.disconnectSession(sid);
+    const res = await fetch(`${baseUrl}/peers/agents/fondant`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, id: "fondant", live: false });
+  });
+
+  test("permanent agent, session ended 61 s ago (grace expired, stale row) → 404", async () => {
+    const sid = store.createSession("fondant").id;
+    store.disconnectSession(sid);
+    const old = Date.now() - 61_000;
+    (store as any).db.prepare("UPDATE agent_sessions SET disconnected_at = ? WHERE id = ?").run(old, sid);
+    (store as any).db.prepare("UPDATE agents SET last_session_end_at = ? WHERE id = 'fondant'").run(old);
+    const res = await fetch(`${baseUrl}/peers/agents/fondant`);
+    expect(res.status).toBe(404);
+  });
+
+  test("ephemeral lane, session ended 5 s ago → 404 (no grace for lanes)", async () => {
+    store.upsertAgent({ id: "eng-1-lane", display_name: "eng-1-lane", pubkey: "pk-lane", permanent: false });
+    const sid = store.createSession("eng-1-lane").id;
+    store.disconnectSession(sid);
+    const res = await fetch(`${baseUrl}/peers/agents/eng-1-lane`);
     expect(res.status).toBe(404);
   });
 });
