@@ -685,10 +685,16 @@ export function createServer({ port, store, router, emitter, log, heartbeats, on
   //   sessions) and hijacked their federated delivery for ~50 min. Gating on a
   //   connected session is the durable fix — a session-blind broker claims
   //   nothing and routing resolves to the agent's real home.
+  //   GRACE (2026-12-22): a PERMANENT, un-reaped agent whose session went
+  //   stale or ended in the last 60 s (a persona recycle) still gets 200,
+  //   with live:false. The message is stored here and replayed on reconnect.
+  //   Senders prefer a live:true claim and never cache a grace claim
+  //   (federation.ts findPeerForAgent). See Store.peerClaim.
   app.get("/peers/agents/:id", (c) => {
     const id = c.req.param("id");
-    const hasLiveSession = store.getActiveSessions(id).length > 0;
-    if (hasLiveSession) return c.json({ ok: true, id });
+    const claim = store.peerClaim(id);
+    if (claim === "live") return c.json({ ok: true, id, live: true });
+    if (claim === "grace") return c.json({ ok: true, id, live: false });
     return c.json({ ok: false, id }, 404);
   });
 

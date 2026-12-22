@@ -883,6 +883,37 @@ export class Store {
     ).all(agentId) as AgentSession[];
   }
 
+  /**
+   * Federation deliverability claim for GET /peers/agents/:id.
+   *
+   * "live"  — a connected session is here now.
+   * "grace" — no connected session, but this is a PERMANENT, un-reaped agent
+   *           whose session went stale or ended within `graceMs`: a persona
+   *           mid-recycle (~10 s gap). Claiming it lets a peer forward the
+   *           message here, where it is stored and replayed on reconnect,
+   *           instead of dropping it as unicast_unknown_dest (2026-12-22
+   *           EC2 -> Terrapin vacherin->fondant losses at 00:34Z, 00:39Z).
+   * null    — anything else. A stale row (no session for longer than the
+   *           grace, the 2026-06-30 fournil hijack), an ephemeral lane, a
+   *           reaped agent, or an unknown id claims nothing.
+   */
+  peerClaim(agentId: string, now: number = Date.now(), graceMs: number = 60_000): "live" | "grace" | null {
+    if (this.getActiveSessions(agentId).length > 0) return "live";
+    const row = this.db.prepare(
+      "SELECT permanent, reaped_at, last_session_end_at FROM agents WHERE id = ?",
+    ).get(agentId) as { permanent: number; reaped_at: number | null; last_session_end_at: number | null } | undefined;
+    if (!row || !row.permanent || row.reaped_at != null) return null;
+    const cutoff = now - graceMs;
+    if (row.last_session_end_at != null && row.last_session_end_at >= cutoff) return "grace";
+    const recent = this.db.prepare(
+      `SELECT 1 FROM agent_sessions WHERE agent_id = ? AND (
+         (status = 'stale' AND last_heartbeat >= ?) OR
+         (status = 'disconnected' AND disconnected_at >= ?)
+       ) LIMIT 1`,
+    ).get(agentId, cutoff, cutoff);
+    return recent ? "grace" : null;
+  }
+
   getStaleSessions(agentId: string): AgentSession[] {
     return this.db.prepare(
       "SELECT * FROM agent_sessions WHERE agent_id = ? AND status = 'stale'"

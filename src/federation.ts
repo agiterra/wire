@@ -139,10 +139,15 @@ export async function verifyForwardedJwt(
 // --- HTTP helpers ---
 
 /**
- * Ask a peer whether they host `agentId`. Returns true on 200, false
- * on 404, throws on anything else (auth / network / unexpected).
+ * Ask a peer whether they host `agentId`. Returns "live" or "grace" on
+ * 200, null on 404, throws on anything else (auth / network / unexpected).
+ * "grace" = body live:false: the agent is a persona mid-recycle there
+ * (Store.peerClaim). A 200 with no `live` field is an older peer, which
+ * answers 200 only for a connected session, so it counts as "live".
  */
-export async function peerHasAgent(peer: Peer, agentId: string): Promise<boolean> {
+export type PeerClaim = "live" | "grace";
+
+export async function peerHasAgent(peer: Peer, agentId: string): Promise<PeerClaim | null> {
   // Hard probe timeout: a dark peer behind a live tunnel edge (fournil via
   // ngrok, 2026-07-02) HANGS the fetch indefinitely — without this, every
   // federated delivery on the broker stalls behind the slowest dead peer.
@@ -151,8 +156,11 @@ export async function peerHasAgent(peer: Peer, agentId: string): Promise<boolean
     headers: { Accept: "application/json" },
     signal: AbortSignal.timeout(3_000),
   });
-  if (res.status === 200) return true;
-  if (res.status === 404) return false;
+  if (res.status === 200) {
+    const body = await res.json().catch(() => null) as { live?: unknown } | null;
+    return body?.live === false ? "grace" : "live";
+  }
+  if (res.status === 404) return null;
   throw new Error(`peer probe ${peer.name} returned ${res.status}: ${await res.text().catch(() => "")}`);
 }
 
@@ -218,38 +226,50 @@ export async function findPeerForAgent(
   }
   const peers = store.listPeers();
   if (peers.length === 0) return null;
-  // Parallel probes. First positive wins.
+  // Parallel probes. First LIVE positive wins at once. A grace positive
+  // (persona mid-recycle on that peer) is held until every probe settles,
+  // so a live claim elsewhere (an agent that moved brokers) beats it.
   const probes = peers.map(async (p) => {
     try {
-      const has = await peerHasAgent(p, agentId);
-      return has ? p : null;
+      const claim = await peerHasAgent(p, agentId);
+      return claim ? { peer: p, claim } : null;
     } catch (e) {
       log?.debug({ event: "peer_probe_fail", peer: p.name, err: (e as Error).message }, "peer probe failed");
       return null;
     }
   });
-  // TRUE first-positive-wins: resolve the moment ANY probe answers yes —
-  // do not wait for the losers (Promise.all made every delivery wait for
-  // the slowest/hung peer; the 2026-07-02 fournil hang stalled ALL
-  // cross-broker traffic on both brokers).
-  const winner = await new Promise<Peer | null>((resolve) => {
+  // TRUE first-positive-wins for live claims: resolve the moment ANY probe
+  // answers live — do not wait for the losers (Promise.all made every
+  // delivery wait for the slowest/hung peer; the 2026-07-02 fournil hang
+  // stalled ALL cross-broker traffic on both brokers). A grace-only result
+  // waits at most for the 3 s probe timeout.
+  const result = await new Promise<{ peer: Peer; claim: PeerClaim } | null>((resolve) => {
     let pending = probes.length;
     let done = false;
+    let grace: { peer: Peer; claim: PeerClaim } | null = null;
     for (const probe of probes) {
-      void probe.then((p) => {
-        if (p !== null && !done) {
+      void probe.then((r) => {
+        if (r !== null && r.claim === "live" && !done) {
           done = true;
-          resolve(p);
+          resolve(r);
+        } else if (r !== null && grace === null) {
+          grace = r;
         }
         pending -= 1;
         if (pending === 0 && !done) {
           done = true;
-          resolve(null);
+          resolve(grace);
         }
       });
     }
   });
-  if (winner && cache) cache.set(agentId, winner.name);
+  const winner = result?.peer ?? null;
+  if (result?.claim === "grace") {
+    log?.info({ event: "peer_grace_claim", peer: result.peer.name, agent: agentId }, "forwarding to peer in recycle grace (not cached)");
+  }
+  // Cache LIVE claims only: a grace claim lasts <= 60 s and must not pin
+  // routing to a broker the agent may have left.
+  if (winner && cache && result?.claim === "live") cache.set(agentId, winner.name);
   return winner;
 }
 
